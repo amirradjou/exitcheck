@@ -182,15 +182,16 @@ def test_verdict_needs_every_week_and_an_interval_above_zero():
     assert not verdict(skipped, (0.05, 0.01, 0.09))[0]
 
 
-def synthetic(chain: str, seed: int = 3) -> pd.DataFrame:
-    """Four weeks before the first test week to the end of the last: one feature predicts pulls the rules miss."""
+def synthetic(chain: str, seed: int = 3, informative: bool = True) -> pd.DataFrame:
+    """Four weeks before the first test week to the end of the last. If informative, one feature predicts the pulls
+    the rules miss; otherwise those pulls are chance, and no feature says anything about them."""
     rng = np.random.default_rng(seed)
     start = int(pd.Timestamp(TEST_WEEKS[0], tz="UTC").timestamp()) - 3 * WEEK_S
     n = 6 * 7 * 24
     t = start + np.arange(n) * HOUR
     signal = rng.random(n)
     rules_hit = rng.random(n) < 0.3
-    pulled = rules_hit | (signal > 0.7)
+    pulled = rules_hit | ((signal if informative else rng.random(n)) > 0.7)
     return pd.DataFrame(
         {
             "id": [f"{chain}:{i}" for i in range(n)],
@@ -230,6 +231,13 @@ def test_evaluate_judges_one_chain_on_every_test_week():
     # The model sees what the rules cannot, so here it must pass.
     assert ev.passed, ev.report
     assert "verdict: PASS" in ev.report
+
+
+def test_evaluate_fails_a_model_with_nothing_to_go_on():
+    ev = evaluate(synthetic("ethereum", informative=False), "ethereum")
+    assert not any(f.skipped for f in ev.folds)
+    assert not ev.passed, ev.report
+    assert "verdict: FAIL" in ev.report
 
 
 def test_evaluate_fails_a_chain_without_data_for_its_test_weeks():
