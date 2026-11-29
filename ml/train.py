@@ -1,25 +1,32 @@
-"""Train and evaluate exitcheck's launch classifier (M4).
+"""Train and evaluate exitcheck's launch classifier (M4) on one chain.
 
-Reads the CSV that `exitcheck dataset` writes, splits it by time (train on the older launches, choose the alert
-threshold on the next ones, test on the newest) and compares the model with the fixed rules on the same test
-launches. The target is whether the launch's liquidity was pulled within a day. Each run is tracked in MLflow
-(local: ml/mlflow.db and ml/mlruns).
+Reads the CSV that `exitcheck dataset` writes and asks one question: do the rules, with the model raising launches they
+let through, catch pulled liquidity better than the rules alone? The target is whether a launch's liquidity was pulled
+within a day. The protocol below was fixed on 2026-11-28, before the data it judges was labelled:
 
-usage: uv run train.py [data/dataset.csv]
+- Rows: a launch counts only if its check read the chain within MAX_CHECK_LAG_S of the launch's funding. A check made
+  hours late (the analyzers behind, a catch-up after downtime) sees a pool that may already be pulled.
+- One deployer: at most MAX_PER_DEPLOYER launches per deployer in each part of a split. One account can launch thousands
+  of near-identical tokens in a day; they would swamp the rest and are not independent samples.
+- Folds: each week in TEST_WEEKS is tested in turn. Thresholds are chosen on the week before it, the model trains on all
+  that came before, and each part ends a day before the next begins, since a label looks a day past its launch.
+- Verdict: the model passes on a chain if rules and model together beat the rules alone on F1 in every test week, and
+  the gap over all test weeks has a 95% interval above zero, resampling whole deployers.
 
-Without a path it reads data/dataset.csv if `exitcheck dataset` wrote one, or else the published dataset.csv.gz, which
-reproduces the numbers in the README.
+Each run is tracked in MLflow (local: ml/mlflow.db and ml/mlruns).
+
+usage: uv run train.py --chain ethereum|base [data/dataset.csv]
 """
 
+import argparse
 import json
-import sys
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import mlflow
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score
 from xgboost import XGBClassifier
 
 HERE = Path(__file__).parent
@@ -36,11 +43,17 @@ META = [
     "buys",
     "sells",
     "minutes_to_pull",
+    "check_lag_s",
+    "deployer",
 ]
 ALERT_LEVELS = {"high-risk", "scam"}
 LABEL_HORIZON_S = (
     24 * 3600
 )  # internal/outcome.Horizon: how far past its launch a label looks
+WEEK_S = 7 * 24 * 3600
+MAX_CHECK_LAG_S = 120
+MAX_PER_DEPLOYER = 20
+TEST_WEEKS = ("2026-11-09", "2026-11-16", "2026-11-23")  # Mondays, UTC
 PARAMS = {
     "n_estimators": 600,
     "learning_rate": 0.05,
@@ -51,11 +64,20 @@ PARAMS = {
     "eval_metric": "aucpr",
     "early_stopping_rounds": 50,
     "random_state": 7,
+    # A few thousand rows train in seconds on one core. Every core, on a machine already busy, made a 2 s run take
+    # three minutes: the threads mostly wait for each other.
+    "n_jobs": 1,
 }
 
 
 def load(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path)
+    missing = [c for c in ("check_lag_s", "deployer") if c not in df.columns]
+    if missing:
+        raise SystemExit(
+            f"{path} has no {', '.join(missing)} column: it was written before the evaluation protocol. "
+            "Write a new one with `exitcheck dataset`."
+        )
     return df.sort_values("funded_at", kind="stable").reset_index(drop=True)
 
 
@@ -63,21 +85,32 @@ def features(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop(columns=META)
 
 
-def split_before(df: pd.DataFrame, end: int, test_n: int, valid_n: int):
-    """Test on the test_n launches ending at index end, choose thresholds on the valid_n launches before them, train on
-    all that came before those. No shuffling. A label looks a day past its launch, so each part stops a full day before
-    the next begins: the model and its thresholds only use outcomes that were known by then, and the launches inside a
-    gap are not used. Trimming a fixed split afterwards would not do, as a threshold window under a day long vanishes."""
-    test = df.iloc[end - test_n : end]
-    known = df[df["funded_at"] + LABEL_HORIZON_S <= test["funded_at"].min()]
-    valid = known.iloc[-valid_n:]
-    train = known[known["funded_at"] + LABEL_HORIZON_S <= valid["funded_at"].min()]
-    return train, valid, test
+def on_time(df: pd.DataFrame) -> pd.DataFrame:
+    """The launches whose check read the chain within MAX_CHECK_LAG_S of their funding. A check with no block time
+    cannot show that and is left out too."""
+    return df[df["check_lag_s"] <= MAX_CHECK_LAG_S]
 
 
-def time_split(df: pd.DataFrame, valid: float = 0.2, test: float = 0.2):
-    n = len(df)
-    return split_before(df, n, int(n * test), int(n * valid))
+def group_key(df: pd.DataFrame) -> pd.Series:
+    """Who launched each row. A row whose deployer is unknown is a group of its own."""
+    d = df["deployer"]
+    return d.where(d.notna() & (d != ""), "id:" + df["id"].astype(str))
+
+
+def cap_per_deployer(df: pd.DataFrame, k: int = MAX_PER_DEPLOYER) -> pd.DataFrame:
+    """Each deployer's first k launches (df is in time order)."""
+    return df[df.groupby(group_key(df)).cumcount() < k]
+
+
+def week_split(df: pd.DataFrame, week_start: int):
+    """Test on the launches funded in the week from week_start (unix seconds), choose thresholds on the week before
+    it, train on everything before that. A label looks a day past its launch, so each part ends a day before the next
+    begins: the model and its thresholds only use outcomes known by then. Each part is capped per deployer."""
+    t = df["funded_at"]
+    test = df[(t >= week_start) & (t < week_start + WEEK_S)]
+    valid = df[(t >= week_start - WEEK_S) & (t + LABEL_HORIZON_S <= week_start)]
+    train = df[t + LABEL_HORIZON_S <= week_start - WEEK_S]
+    return tuple(cap_per_deployer(part) for part in (train, valid, test))
 
 
 def rules_alert(df: pd.DataFrame) -> np.ndarray:
@@ -121,21 +154,6 @@ def score(y: np.ndarray, alert: np.ndarray) -> Score:
     )
 
 
-def pick_threshold(y: np.ndarray, p: np.ndarray, min_precision: float) -> float:
-    """The lowest threshold (most recall) whose precision on these launches is at least min_precision; if none
-    reaches it, the one with the best F1."""
-    candidates = np.unique(p)[::-1]
-    best, best_f1 = 0.5, -1.0
-    chosen = None
-    for t in candidates:
-        s = score(y, p >= t)
-        if s.precision >= min_precision:
-            chosen = t
-        if s.f1 > best_f1:
-            best, best_f1 = t, s.f1
-    return float(chosen if chosen is not None else best)
-
-
 def pick_grey_threshold(
     y: np.ndarray, p: np.ndarray, rules: np.ndarray, min_precision: float = 0.5
 ) -> float:
@@ -153,55 +171,114 @@ def pick_grey_threshold(
     return chosen
 
 
+def _ratio(x: np.ndarray, d: np.ndarray) -> np.ndarray:
+    return np.divide(x, d, out=np.zeros(len(x)), where=d > 0)
+
+
 def bootstrap_gap(
-    y: np.ndarray, a: np.ndarray, b: np.ndarray, n: int = 2000, seed: int = 7
+    y: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    groups: np.ndarray | None = None,
+    n: int = 2000,
+    seed: int = 7,
 ) -> dict[str, tuple[float, float, float]]:
-    """How much better alerts a are than alerts b, resampling the same launches for both, with a 95% interval. A gap
-    whose interval spans zero is not established by this test set, however good the point estimate looks."""
+    """How much better alerts a are than alerts b on the same launches, with a 95% interval. With groups, whole groups
+    are drawn (a deployer's launches together): drawing one account's launches one by one would make the interval too
+    narrow. A gap whose interval spans zero is not established, however good the point estimate looks."""
+    y, a, b = (np.asarray(x, bool) for x in (y, a, b))
+    codes = pd.factorize(
+        pd.Series(groups if groups is not None else np.arange(len(y)))
+    )[0]
+    g = int(codes.max()) + 1
+    # Per group: true alerts and alerts for a and b, and pulls. A resample's totals are these weighted by how often
+    # each group was drawn.
+    per = np.stack(
+        [
+            np.bincount(codes, weights=w.astype(float), minlength=g)
+            for w in (y & a, a, y & b, b, y)
+        ]
+    )
     rng = np.random.default_rng(seed)
-    out: dict[str, list[float]] = {"precision": [], "recall": [], "f1": []}
-    for _ in range(n):
-        i = rng.integers(0, len(y), len(y))
-        sa, sb = score(y[i], a[i]), score(y[i], b[i])
-        out["precision"].append(sa.precision - sb.precision)
-        out["recall"].append(sa.recall - sb.recall)
-        out["f1"].append(sa.f1 - sb.f1)
+    draws = np.empty((n, 5))
+    for k in range(n):
+        draws[k] = per @ np.bincount(rng.integers(0, g, g), minlength=g)
+    tp_a, al_a, tp_b, al_b, pos = draws.T
+
+    def metrics(tp, al_x, pos):
+        return {
+            "precision": _ratio(tp, al_x),
+            "recall": _ratio(tp, pos),
+            "f1": _ratio(2 * tp, al_x + pos),
+        }
+
+    ma, mb = metrics(tp_a, al_a, pos), metrics(tp_b, al_b, pos)
+    sa, sb = score(y, a), score(y, b)
     point = {
-        "precision": score(y, a).precision - score(y, b).precision,
-        "recall": score(y, a).recall - score(y, b).recall,
-        "f1": score(y, a).f1 - score(y, b).f1,
+        "precision": sa.precision - sb.precision,
+        "recall": sa.recall - sb.recall,
+        "f1": sa.f1 - sb.f1,
     }
     return {
-        k: (point[k], float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5)))
-        for k, v in out.items()
+        k: (
+            point[k],
+            float(np.percentile(ma[k] - mb[k], 2.5)),
+            float(np.percentile(ma[k] - mb[k], 97.5)),
+        )
+        for k in point
     }
 
 
-def walk_forward(df: pd.DataFrame, folds: int = 3) -> list[dict]:
-    """Repeat the whole procedure with the cut moving forward: one split could be a lucky one. Each fold trains on
-    everything known before its threshold launches and tests on the launches right after them."""
-    n, rows = len(df), []
-    step = n // (folds + 3)
-    for k in range(folds):
-        train, valid, test = split_before(df, n - (folds - 1 - k) * step, step, step)
-        if train["pulled"].nunique() < 2 or valid["pulled"].nunique() < 2:
-            continue  # too little history before this cut to say anything
-        model = fit(train, valid)
-        y_valid, y_test = valid["pulled"].to_numpy(bool), test["pulled"].to_numpy(bool)
-        rules_valid = rules_alert(valid)
-        grey_t = pick_grey_threshold(y_valid, proba(model, valid), rules_valid)
-        rules_test = rules_alert(test)
-        p_test = proba(model, test)
-        rows.append(
-            {
-                "train": len(train),
-                "test": len(test),
-                "rules": score(y_test, rules_test),
-                "combined": score(y_test, rules_test | (p_test >= grey_t)),
-                "added": int(((p_test >= grey_t) & ~rules_test).sum()),
-            }
+@dataclass
+class Fold:
+    week: str
+    train: int = 0
+    valid: int = 0
+    test: int = 0
+    skipped: str = ""  # why the week could not be evaluated
+    rules: Score | None = None
+    combined: Score | None = None
+    threshold: float = 1.01
+    test_rows: pd.DataFrame | None = field(default=None, repr=False)
+    combined_alert: np.ndarray | None = field(default=None, repr=False)
+    model: XGBClassifier | None = field(default=None, repr=False)
+
+
+def run_fold(df: pd.DataFrame, week: str) -> Fold:
+    train, valid, test = week_split(df, int(pd.Timestamp(week, tz="UTC").timestamp()))
+    f = Fold(week, len(train), len(valid), len(test))
+    if len(test) == 0:
+        f.skipped = "no test launches"
+    elif train["pulled"].nunique() < 2 or valid["pulled"].nunique() < 2:
+        f.skipped = "training or threshold launches have one outcome only"
+    if f.skipped:
+        return f
+    f.model = fit(train, valid)
+    f.threshold = pick_grey_threshold(
+        valid["pulled"].to_numpy(bool), proba(f.model, valid), rules_alert(valid)
+    )
+    y, rules = test["pulled"].to_numpy(bool), rules_alert(test)
+    f.combined_alert = rules | (proba(f.model, test) >= f.threshold)
+    f.rules, f.combined = score(y, rules), score(y, f.combined_alert)
+    f.test_rows = test
+    return f
+
+
+def verdict(folds: list[Fold], f1_gap: tuple[float, float, float]) -> tuple[bool, str]:
+    if any(f.skipped for f in folds):
+        return False, "not every test week could be evaluated"
+    worse = [f.week for f in folds if f.combined.f1 <= f.rules.f1]
+    if worse:
+        return (
+            False,
+            f"no better than the rules alone in the week of {', '.join(worse)}",
         )
-    return rows
+    if f1_gap[1] <= 0:
+        return False, "the F1 gain's 95% interval does not exclude zero"
+    return (
+        True,
+        "better than the rules alone in every test week, and the gain's interval excludes zero",
+    )
 
 
 def table(rows: dict[str, Score]) -> str:
@@ -213,159 +290,141 @@ def table(rows: dict[str, Score]) -> str:
     return "\n".join(out)
 
 
-def main(path: Path) -> None:
-    df = load(path)
-    train, valid, test = time_split(df)
-    y = {
-        k: d["pulled"].to_numpy(bool)
-        for k, d in (("train", train), ("valid", valid), ("test", test))
-    }
-    model = fit(train, valid)
-    p_valid, p_test = proba(model, valid), proba(model, test)
+@dataclass
+class Evaluation:
+    chain: str
+    rows: int
+    late: int
+    folds: list[Fold]
+    f1_gap: tuple[float, float, float] | None
+    passed: bool
+    why: str
+    report: str
 
-    rules_valid, rules_test_alert = rules_alert(valid), rules_alert(test)
-    rules_valid_score = score(y["valid"], rules_valid)
-    threshold = pick_threshold(y["valid"], p_valid, rules_valid_score.precision)
-    grey_threshold = pick_grey_threshold(y["valid"], p_valid, rules_valid)
-    model_alert = p_test >= threshold
-    combined_alert = rules_test_alert | (p_test >= grey_threshold)
-    model_test, rules_test = (
-        score(y["test"], model_alert),
-        score(y["test"], rules_test_alert),
-    )
-    combined_test = score(y["test"], combined_alert)
 
-    def when(d: pd.DataFrame) -> str:
-        t = pd.to_datetime(d["funded_at"], unit="s", utc=True)
-        return f"{t.min():%Y-%m-%d %H:%M} to {t.max():%Y-%m-%d %H:%M} UTC"
-
-    def mix(d: pd.DataFrame) -> str:
-        return ", ".join(f"{k} {v}" for k, v in d["chain"].value_counts().items())
-
-    def gap(name: str, alert: np.ndarray) -> str:
-        g = bootstrap_gap(y["test"], alert, rules_test_alert)
-        return (
-            "; ".join(
-                f"{k} {v[0]:+.1%} (95% interval {v[1]:+.1%} to {v[2]:+.1%})"
-                for k, v in g.items()
-                if k != "f1"
-            )
-            + f"; F1 {g['f1'][0]:+.3f} ({g['f1'][1]:+.3f} to {g['f1'][2]:+.3f}) [{name}]"
-        )
-
+def evaluate(df: pd.DataFrame, chain: str) -> Evaluation:
+    df = df[df["chain"] == chain]
+    kept = on_time(df)
+    folds = [run_fold(kept, w) for w in TEST_WEEKS]
+    ran = [f for f in folds if not f.skipped]
     lines = [
         (
-            f"launches: {len(df)} ({df['pulled'].mean():.0%} pulled within a day); "
-            f"train {len(train)} ({when(train)}; {mix(train)}), threshold {len(valid)} ({when(valid)}; {mix(valid)}), "
-            f"test {len(test)} ({when(test)}; {mix(test)})"
-        ),
-        (
-            f"model-alone threshold {threshold:.3f} (the rules' precision on the threshold launches: "
-            f"{rules_valid_score.precision:.1%}), threshold on what the rules let through {grey_threshold:.3f}; "
-            f"model PR-AUC on test {average_precision_score(y['test'], p_test):.3f}"
+            f"{chain}: {len(df)} labelled launches, {len(df) - len(kept)} left out as checked over "
+            f"{MAX_CHECK_LAG_S} s after funding; at most {MAX_PER_DEPLOYER} per deployer in each part"
         ),
         "",
-        table(
-            {
-                "rules alone": rules_test,
-                "model alone": model_test,
-                "rules, model on what they let through": combined_test,
-            }
-        ),
-        "",
-        "against the rules alone, same launches resampled:",
-        gap("model alone", model_alert),
-        gap("rules + model", combined_alert),
-    ]
-    for name, m in [
-        *(
-            (str(d), (test["dex"] == d).to_numpy())
-            for d in sorted(test["dex"].unique())
-        ),
-        *(
-            (str(c), (test["chain"] == c).to_numpy())
-            for c in sorted(test["chain"].unique())
-        ),
-    ]:
-        lines += [
-            "",
-            f"{name} ({m.sum()} test launches, {y['test'][m].mean():.0%} pulled)",
-            table(
-                {
-                    "rules alone": score(y["test"][m], rules_test_alert[m]),
-                    "model alone": score(y["test"][m], model_alert[m]),
-                    "rules + model": score(y["test"][m], combined_alert[m]),
-                }
-            ),
-        ]
-    folds = walk_forward(df)
-    added = (p_test >= grey_threshold) & ~rules_test_alert
-    lines += [
-        "",
-        (
-            f"alerts added to the rules': {added.sum()}, of which pulled {y['test'][added].sum()}; "
-            f"pulls the rules missed: {(y['test'] & ~rules_test_alert).sum()}"
-        ),
-        "",
-        "walk-forward (the same procedure, cut earlier each time):",
-        "| train | test | rules P / R / F1 | rules + model P / R / F1 | added alerts |",
-        "|---|---|---|---|---|",
+        "| test week | train | threshold | test | rules P / R / F1 | rules + model P / R / F1 | added alerts (right) |",
+        "|---|---|---|---|---|---|---|",
     ]
     for f in folds:
-        r, c = f["rules"], f["combined"]
+        if f.skipped:
+            lines.append(
+                f"| {f.week} | {f.train} | {f.valid} | {f.test} | not evaluated: {f.skipped} | | |"
+            )
+            continue
+        r, c = f.rules, f.combined
+        added = f.combined_alert & ~rules_alert(f.test_rows)
+        right = int((added & f.test_rows["pulled"].to_numpy(bool)).sum())
         lines.append(
-            f"| {f['train']} | {f['test']} | {r.precision:.1%} / {r.recall:.1%} / {r.f1:.2f} "
-            f"| {c.precision:.1%} / {c.recall:.1%} / {c.f1:.2f} | {f['added']} |"
+            f"| {f.week} | {f.train} | {f.valid} | {f.test} | {r.precision:.1%} / {r.recall:.1%} / {r.f1:.2f} "
+            f"| {c.precision:.1%} / {c.recall:.1%} / {c.f1:.2f} | {int(added.sum())} ({right}) |"
         )
-    report = "\n".join(lines)
-    print(report)
-
-    importance = dict(
-        sorted(
-            zip(features(df).columns, model.feature_importances_.tolist()),
-            key=lambda kv: -kv[1],
-        )
+    gap = None
+    if ran:
+        test = pd.concat([f.test_rows for f in ran])
+        y = test["pulled"].to_numpy(bool)
+        rules = rules_alert(test)
+        combined = np.concatenate([f.combined_alert for f in ran])
+        gap = bootstrap_gap(y, combined, rules, group_key(test).to_numpy())["f1"]
+        lines += [
+            "",
+            (
+                f"all test weeks ({len(test)} launches, {y.mean():.0%} pulled), rules + model against the rules "
+                f"alone: F1 {gap[0]:+.3f} (95% interval {gap[1]:+.3f} to {gap[2]:+.3f}, resampling deployers)"
+            ),
+        ]
+        for dex in sorted(test["dex"].unique()):
+            m = (test["dex"] == dex).to_numpy()
+            lines += [
+                "",
+                f"{dex} ({m.sum()} test launches, {y[m].mean():.0%} pulled)",
+                table(
+                    {
+                        "rules alone": score(y[m], rules[m]),
+                        "rules + model": score(y[m], combined[m]),
+                    }
+                ),
+            ]
+    passed, why = (
+        verdict(folds, gap) if gap else (False, "no test week could be evaluated")
     )
-    mlflow.set_tracking_uri(f"sqlite:///{HERE / 'mlflow.db'}")
+    lines += ["", f"verdict: {'PASS' if passed else 'FAIL'}: {why}"]
+    return Evaluation(
+        chain, len(df), len(df) - len(kept), folds, gap, passed, why, "\n".join(lines)
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--chain", required=True, choices=["ethereum", "base"])
+    ap.add_argument("path", nargs="?", type=Path, default=HERE / "data" / "dataset.csv")
+    args = ap.parse_args(argv)
+    ev = evaluate(load(args.path), args.chain)
+    print(ev.report)
+
+    mlflow.set_tracking_uri(
+        os.environ.get("MLFLOW_TRACKING_URI", f"sqlite:///{HERE / 'mlflow.db'}")
+    )
     mlflow.set_experiment("exitcheck-m4")
-    with mlflow.start_run():
+    with mlflow.start_run(run_name=f"protocol-{args.chain}"):
         mlflow.log_params(
             {
                 **PARAMS,
-                "threshold": threshold,
-                "grey_threshold": grey_threshold,
-                "rows": len(df),
-                "best_iteration": model.best_iteration,
+                "chain": args.chain,
+                "rows": ev.rows,
+                "late": ev.late,
+                "max_check_lag_s": MAX_CHECK_LAG_S,
+                "max_per_deployer": MAX_PER_DEPLOYER,
+                "test_weeks": ",".join(TEST_WEEKS),
             }
         )
-        for name, s in (
-            ("model", model_test),
-            ("rules", rules_test),
-            ("combined", combined_test),
-        ):
+        for i, f in enumerate(ev.folds):
+            if f.skipped:
+                continue
             mlflow.log_metrics(
                 {
-                    f"test_{name}_precision": s.precision,
-                    f"test_{name}_recall": s.recall,
-                    f"test_{name}_f1": s.f1,
-                    f"test_{name}_alerts": s.alerts,
+                    f"week{i}_rules_f1": f.rules.f1,
+                    f"week{i}_combined_f1": f.combined.f1,
+                    f"week{i}_threshold": f.threshold,
                 }
             )
-        mlflow.log_metric(
-            "test_model_pr_auc", average_precision_score(y["test"], p_test)
-        )
-        out = HERE / "out"
-        out.mkdir(exist_ok=True)
-        model.save_model(out / "model.json")
-        (out / "importance.json").write_text(json.dumps(importance, indent=1))
-        (out / "results.md").write_text(report + "\n")
+        if ev.f1_gap:
+            mlflow.log_metrics(
+                {
+                    "f1_gap": ev.f1_gap[0],
+                    "f1_gap_low": ev.f1_gap[1],
+                    "f1_gap_high": ev.f1_gap[2],
+                }
+            )
+        mlflow.log_metric("passed", float(ev.passed))
+        out = HERE / "out" / args.chain
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "results.md").write_text(ev.report + "\n")
+        last = next((f for f in reversed(ev.folds) if f.model is not None), None)
+        if last:
+            last.model.save_model(out / "model.json")
+            importance = dict(
+                sorted(
+                    zip(
+                        last.model.get_booster().feature_names,
+                        last.model.feature_importances_.tolist(),
+                    ),
+                    key=lambda kv: -kv[1],
+                )
+            )
+            (out / "importance.json").write_text(json.dumps(importance, indent=1))
         mlflow.log_artifacts(str(out))
 
 
-def default_path() -> Path:
-    built = HERE / "data" / "dataset.csv"
-    return built if built.exists() else HERE / "dataset.csv.gz"
-
-
 if __name__ == "__main__":
-    main(Path(sys.argv[1]) if len(sys.argv) > 1 else default_path())
+    main()
