@@ -10,7 +10,7 @@ What each milestone measured, when, and what it showed. How each part works is i
 | M1 ✅ | Buy-then-sell simulation on an Anvil fork | every known honeypot in the set flagged; no legitimate token flagged — **6/6 flagged, 0/10 legitimate flagged, see [M1 results](#m1-results)** |
 | M2 ✅ | Telegram bot: verdict + reasons, cached in Redis | median answer under 10 s cold, instant when cached — **9.1 s cold, 0.5 ms cached, see [M2 results](#m2-results)** |
 | M3 | Live watch: factory events → Kafka → analyzers → alerts channel | a day of launches processed with lag under a minute and no duplicates — **the measured day: 262 of 264 under a minute (median 8.9 s), 0 duplicates, but 36 of Ethereum's 91 launches never seen (since fixed); no full day has been measured since the fixes, see [M3 results](#m3-results)** |
-| M4 | Labelled dataset, features, model, MLflow | time-split precision/recall published; beats the hard rules alone — **published, not yet beating them clearly, see [M4 status](#m4-status)** |
+| M4 | Labelled dataset, features, model, MLflow | time-split precision/recall published; beats the hard rules alone — **on Ethereum it does not beat them (2026-11-29); Base not judged yet, see [M4 status](#m4-status)** |
 | M5 ✅ | Grounded "why" explanations | on a review set, every sentence cites a check or a source line — **58 of 58, read by hand, see [M5 results](#m5-results)** |
 | M6 | Public demo and results | README shows tokens analysed, precision at the alert threshold, median time to verdict; a hosted demo is postponed |
 
@@ -278,10 +278,11 @@ What the numbers show:
 
 ## M4 status
 
-**Not done.** The evaluation is in place, and what it says so far is promising but not stable, so the model is not in the live
-verdict. These are the numbers as of 2026-11-05. `ml/train.py` as it stood then (commit 8c7a622) reproduces them from
-[`ml/dataset.csv.gz`](../ml/dataset.csv.gz): 1,144 launches, 72% of them pulled within a day. The current `train.py` follows
-the protocol below and refuses that file, which has no check lag or deployer.
+**Not done.** On Ethereum the model does not beat the rules ([judged 2026-11-29](#ethereum-judged-2026-11-29-no-better-than-the-rules)),
+and Base has not been judged yet, so the model is not in the live verdict. Before that result comes the first look, as of 2026-11-05.
+`ml/train.py` as it stood then (commit 8c7a622) reproduces it from [`ml/dataset.csv.gz`](../ml/dataset.csv.gz): 1,144 launches,
+72% of them pulled within a day. The current `train.py` follows the protocol below and refuses that file, which has no check lag
+or deployer.
 
 | 228 test launches, 2026-10-30 to 10-31 | alerts | precision | recall | F1 |
 |---|---|---|---|---|
@@ -331,6 +332,34 @@ fork. Ethereum's backfill (back to October 16) is done; Base's stops here, as No
   Base after its own. Either way the result goes here, and the model stays out of the live verdict unless it passes.
 
 Ethereum's live data ends on November 24: the watch has not kept up since the laptop running it was suspended for 20 hours.
+
+### Ethereum, judged 2026-11-29: no better than the rules
+
+`uv run train.py --chain ethereum`, run once, at commit b404002, on 3,426 labelled Ethereum launches: the 1,755 labelled on
+November 5, and 1,671 labelled for this test, 1,612 of them live launches from November (70% of the new labels are pulls). 16 were
+left out as checked over 120 s after funding.
+
+| test week | trained on | threshold launches | tested on | rules: precision / recall / F1 | rules and model | alerts added (right) |
+|---|---|---|---|---|---|---|
+| Nov 9 | 1,786 | 210 | 648 | 80.0% / 91.9% / 0.855 | 79.6% / 93.8% / 0.861 | 14 (9) |
+| Nov 16 | 1,988 | 539 | 467 | 69.8% / 95.8% / 0.808 | 66.7% / 100.0% / 0.801 | 36 (12) |
+| Nov 23 | 2,608 | 418 | 158 | 60.9% / 87.5% / 0.718 | 62.2% / 95.8% / 0.754 | 10 (8) |
+
+Over the three weeks (1,273 launches, 67% pulled) the model adds 0.004 of F1, with a 95% interval of −0.004 to +0.013 when whole
+deployers are resampled. It loses in the week of November 16 and the interval spans zero, so by the rules fixed beforehand it fails
+on Ethereum and stays out of the verdict.
+
+What it shows:
+
+- **The threshold does not carry over from one week to the next.** For the week of November 16, the threshold chosen on the week
+  before was 0.22. It added 36 alerts and 12 were right: a third, where the rule asks for more than half on the threshold launches.
+- **Uniswap v3 got worse.** On 158 v3 test launches (17% pulled) the rules catch 48% of the pulls at 37% precision; with the model,
+  59% at 28%, and F1 falls from 0.42 to 0.38. The first look above had v3 as where the model helped most. On Ethereum in November it
+  does not.
+- **On v2 the rules leave little to add.** They catch 94% of the pulls at 75% precision; the model adds 3 points of recall and F1
+  moves from 0.84 to 0.85.
+
+Base is judged the same way once its November launches are labelled.
 
 ## M5 results
 
