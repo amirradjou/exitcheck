@@ -49,7 +49,7 @@ Full tables and how each was measured: [docs/RESULTS.md](docs/RESULTS.md).
 | Simulation | 6 of 6 honeypots in the test set flagged, 0 of 10 legitimate tokens flagged |
 | Bot | median answer 9.1 s, 0.5 ms from the cache, on the same test set |
 | Live watch, one day (2026-10-30) | 264 launches checked, median 8.9 s from first liquidity to verdict, 0 duplicates. It missed 36 of Ethereum's 91 launches; that is fixed, but no full day has been measured since |
-| Classifier | evaluated on a time split; not yet better than the rules across splits, so it is not in the verdict |
+| Classifier | on Ethereum, judged on three November weeks by rules fixed beforehand: no better than the rules alone (F1 +0.004, 95% interval −0.004 to +0.013), so it is not in the verdict. Base is next |
 | Explanations | 58 of 58 sentences cite a check or a source line, read by hand |
 
 On that measured day, 177 Uniswap v2 launches were flagged because the deployer still held the pool's liquidity tokens.
