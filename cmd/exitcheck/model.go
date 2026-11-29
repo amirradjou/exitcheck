@@ -30,8 +30,10 @@ func runLabel(ctx context.Context, args []string) error {
 	horizon := fs.Duration("horizon", outcome.Horizon, "how long after its first liquidity a launch is watched for a pull")
 	limit := fs.Int("limit", 0, "label at most this many launches per chain (0: all)")
 	checked := fs.Bool("checked", false, "only launches with a report, the ones the dataset can use")
+	chains := fs.String("chains", "ethereum,base", "comma-separated chains")
+	before := fs.String("before", "", "only launches funded before this time (2026-11-26 or RFC3339)")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: exitcheck label [-horizon 24h] [-checked] [-limit N]   (DATABASE_URL)")
+		fmt.Fprintln(fs.Output(), "usage: exitcheck label [-horizon 24h] [-checked] [-chains ethereum,base] [-before T] [-limit N]   (DATABASE_URL)")
 		fs.PrintDefaults()
 	}
 	if err := parse(fs, args); err != nil {
@@ -40,14 +42,30 @@ func runLabel(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	nets, err := parseChains(*chains)
+	if err != nil {
+		return err
+	}
+	// A launch can be labelled once its horizon has passed; -before stops earlier, so a run can leave out a stretch
+	// whose launches the dataset will not use (checked late, or one deployer's burst) without counting them by hand.
+	cutoff := time.Now().Add(-*horizon)
+	if *before != "" {
+		t, err := parseTime(*before)
+		if err != nil {
+			return usageError{"-before: " + err.Error()}
+		}
+		if t.Before(cutoff) {
+			cutoff = t
+		}
+	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	st, err := store.Open(ctx, env("DATABASE_URL", defaultDatabase))
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	for _, net := range chain.Networks() {
-		launches, err := st.Unlabelled(ctx, net.Name, time.Now().Add(-*horizon), *checked, *limit)
+	for _, net := range nets {
+		launches, err := st.Unlabelled(ctx, net.Name, cutoff, *checked, *limit)
 		if err != nil {
 			return err
 		}
@@ -125,13 +143,9 @@ func runBackfill(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("queued %d of the live watch's launches\n", n)
 	}
-	var nets []chain.Network
-	for name := range strings.SplitSeq(*chains, ",") {
-		net, err := chain.ByName(strings.TrimSpace(name))
-		if err != nil {
-			return usageError{err.Error()}
-		}
-		nets = append(nets, net)
+	nets, err := parseChains(*chains)
+	if err != nil {
+		return err
 	}
 	if *from != "" {
 		start, err := parseTime(*from)
@@ -228,6 +242,19 @@ func scan(ctx context.Context, st *store.Store, net chain.Network, start, end ti
 	return st.AddBackfill(ctx, found)
 }
 
+// parseChains reads a -chains flag: comma-separated chain names.
+func parseChains(list string) ([]chain.Network, error) {
+	var nets []chain.Network
+	for name := range strings.SplitSeq(list, ",") {
+		net, err := chain.ByName(strings.TrimSpace(name))
+		if err != nil {
+			return nil, usageError{err.Error()}
+		}
+		nets = append(nets, net)
+	}
+	return nets, nil
+}
+
 func parseTime(s string) (time.Time, error) {
 	if t, err := time.Parse(time.DateOnly, s); err == nil {
 		return t, nil
@@ -269,7 +296,7 @@ func runDataset(ctx context.Context, args []string) error {
 	defer f.Close()
 	w := csv.NewWriter(f)
 	header := []string{"id", "chain", "dex", "funded_at", "source", "rules_level", "live_level",
-		"pulled", "bait", "buys", "sells", "minutes_to_pull"}
+		"pulled", "bait", "buys", "sells", "minutes_to_pull", "check_lag_s", "deployer"}
 	if err := w.Write(append(header, features.Names...)); err != nil {
 		return err
 	}
@@ -283,8 +310,13 @@ func runDataset(ctx context.Context, args []string) error {
 		if o.Pulled && !o.PulledAt.IsZero() {
 			minutes = strconv.FormatFloat(o.PulledAt.Sub(s.FundedAt).Minutes(), 'f', 2, 64)
 		}
+		lag := ""
+		if secs, ok := features.CheckLag(&r, s.FundedAt); ok {
+			lag = strconv.FormatFloat(secs, 'f', -1, 64)
+		}
 		row := []string{s.ID, s.Chain, s.DEX, strconv.FormatInt(s.FundedAt.Unix(), 10), s.Source, s.Level, s.LiveLevel,
-			strconv.FormatBool(o.Pulled), strconv.FormatBool(o.Bait), strconv.Itoa(o.Buys), strconv.Itoa(o.Sells), minutes}
+			strconv.FormatBool(o.Pulled), strconv.FormatBool(o.Bait), strconv.Itoa(o.Buys), strconv.Itoa(o.Sells), minutes,
+			lag, features.Deployer(&r)}
 		for _, x := range features.Vector(&r) {
 			if math.IsNaN(x) {
 				row = append(row, "")
