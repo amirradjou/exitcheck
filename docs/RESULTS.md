@@ -279,8 +279,9 @@ What the numbers show:
 ## M4 status
 
 **Not done.** The evaluation is in place, and what it says so far is promising but not stable, so the model is not in the live
-verdict. These are the numbers as of 2026-11-05. `cd ml && uv run train.py` reproduces them from
-[`ml/dataset.csv.gz`](../ml/dataset.csv.gz): 1,144 launches, 72% of them pulled within a day.
+verdict. These are the numbers as of 2026-11-05. `ml/train.py` as it stood then (commit 8c7a622) reproduces them from
+[`ml/dataset.csv.gz`](../ml/dataset.csv.gz): 1,144 launches, 72% of them pulled within a day. The current `train.py` follows
+the protocol below and refuses that file, which has no check lag or deployer.
 
 | 228 test launches, 2026-10-30 to 10-31 | alerts | precision | recall | F1 |
 |---|---|---|---|---|
@@ -312,9 +313,24 @@ Where it looks most useful is Uniswap v3, whose positions the rules cannot read:
 at 33% precision, the model alone 80% at 69%. That is also where the data shifts most. Base v3 pools were pulled at 14% from October 16
 to 19 and at 0% (0 of 46) from October 29. Read straight from the pools' logs, that drop is real, not a labelling error.
 
-What is left: finish the two-week backfill (Ethereum back to October 16, Base from October 29 back to October 20), label it all, and
-evaluate once more, with launches from after the training data as the test. M4 is done if the model then beats the rules across the
-folds, and this section will say so either way.
+### The next evaluation, fixed before its data was labelled
+
+Written down on 2026-11-28, before the launches it judges had labels. The live watch kept every check's report through November,
+so the test is November's live launches: newer than anything the model was tuned on, and checked live rather than replayed on a
+fork. Ethereum's backfill (back to October 16) is done; Base's stops here, as November gives Base more launches than it would.
+
+- **Rows.** A launch counts only if its check read the chain within 120 s of the launch's funding. A check made hours late sees a
+  pool that may already be pulled: on November 26 the analyzers fell nine hours behind.
+- **One deployer.** At most 20 launches per deployer in each part of a split. One account launched 4,536 tokens on Base in six hours
+  that day; near-identical launches from one account are not independent samples.
+- **Folds.** Each of the weeks from November 9, 16 and 23 is tested in turn. Thresholds are chosen on the week before it, the model
+  trains on everything earlier, and each part ends a day before the next begins. The threshold rule is the one above, unchanged, so
+  this is also its test.
+- **Verdict, once per chain.** Rules and model together must beat the rules alone on F1 in every test week, and the gain over all
+  three weeks must have a 95% interval above zero, resampling whole deployers. Ethereum is judged when its November labels are in,
+  Base after its own. Either way the result goes here, and the model stays out of the live verdict unless it passes.
+
+Ethereum's live data ends on November 24: the watch has not kept up since the laptop running it was suspended for 20 hours.
 
 ## M5 results
 

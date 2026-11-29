@@ -205,9 +205,9 @@ Limits:
 
 ```sh
 ./bin/exitcheck backfill -watch -from 2026-10-16 -to 2026-10-29T23:20:00Z  # past launches, checked as they stood
-./bin/exitcheck label -checked                                             # what happened in the day after each
+./bin/exitcheck label -checked -chains ethereum                            # what happened in the day after each
 ./bin/exitcheck dataset                                                    # ml/data/dataset.csv
-cd ml && uv run train.py                                                  # time split, model vs rules, MLflow
+cd ml && uv run train.py --chain ethereum                                 # weekly folds, rules vs rules + model, MLflow
 ```
 
 - **A label is what the chain did, not a list of scams.** `exitcheck label` reads each launch's pool logs, from the
@@ -232,13 +232,14 @@ cd ml && uv run train.py                                                  # time
   history, the simulation's steps and taxes. Explorer answers are left out (verified source, powers found only in
   source, Blockscout's holder list): a backfill cannot have them, and a live launch is usually too new to be indexed.
   A value the check could not read stays missing.
-- **Time split.** `ml/train.py` (XGBoost, tracked in a local MLflow store) trains on the oldest launches, picks its thresholds
-  on the next ones and tests on the newest, so the model is judged on launches it could not have seen. A label looks a day past
-  its launch, so each part stops a full day before the next begins: without that gap, the last day of training data holds what
-  happened after the cut. The whole procedure is repeated with the cut moved earlier (walk-forward), since one split can be
-  lucky, and differences from the rules come with a bootstrap interval over the same test launches. Results are also split by
-  venue and chain: the rules catch nearly every v2 pull (the deployer holds the LP tokens) and miss most v3 ones (positions are
-  NFTs, so who holds them is not checked).
+- **Time split, one chain at a time.** `ml/train.py` (XGBoost, tracked in a local MLflow store) tests on one week, picks its
+  thresholds on the week before and trains on everything earlier, so the model is judged on launches it could not have seen. A
+  label looks a day past its launch, so each part stops a full day before the next begins: without that gap, the last day of
+  training data holds what happened after the cut. It does this for three test weeks in turn, since one split can be lucky.
+  Launches checked over two minutes after their funding are left out, as is any deployer's 21st launch onward in each part, and
+  the gain over the rules comes with a bootstrap interval that resamples whole deployers. The rules for passing are in
+  [M4 status](RESULTS.md#m4-status). Results are also split by venue: the rules catch nearly every v2 pull (the deployer holds
+  the LP tokens) and miss most v3 ones (positions are NFTs, so who holds them is not checked).
 - **The rules first, the model where they are silent.** That is the form it would run in, and the one that counts. It could raise
   a launch the rules let through to high risk and could never lower anything. Lowering would be wrong even when the model is
   right about the day: an owner who can mint and has not yet done so has not stopped being dangerous because the pool survived
